@@ -1,0 +1,10 @@
+[Unit]
+Description=ClipStash Clipboard Monitoring Daemon
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/clipstash daemon
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

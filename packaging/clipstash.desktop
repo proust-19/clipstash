@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=ClipStash
+Comment=Clipboard History Manager
+Exec=clipstash gui
+Icon=edit-paste
+Terminal=false
+Type=Application
+Categories=Utility;
+Keywords=clipboard;copy;paste;history;
+StartupNotify=true
