@@ -12,7 +12,7 @@ use crate::classify::{classify, Kind};
 use crate::clipboard::ClipboardMonitor;
 use crate::config::Config;
 use crate::sensitive;
-use crate::storage::{ClipboardEntry, ClipboardHistory, DaemonLock};
+use crate::storage::{self, ClipboardEntry, ClipboardHistory, DaemonLock};
 use crate::util::truncate;
 
 const BG_DARK: Color32 = Color32::from_rgb(37, 37, 39);
@@ -27,7 +27,6 @@ const STROKE: Color32 = Color32::from_rgb(60, 60, 64);
 const CARD_STROKE: Color32 = Color32::from_rgb(54, 54, 58);
 const GOLD: Color32 = Color32::from_rgb(234, 179, 8);
 const ACCENT: Color32 = Color32::from_rgb(59, 158, 255);
-const SUCCESS: Color32 = Color32::from_rgb(52, 211, 153);
 const MUTED: Color32 = Color32::from_rgb(156, 163, 175);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 235);
 const TEXT_BRIGHT: Color32 = Color32::from_rgb(243, 244, 246);
@@ -41,8 +40,56 @@ const MAX_PREVIEW_CHARS: usize = 20_000;
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [500.0, 680.0];
 const BUBBLE_SIZE: [f32; 2] = [192.0, 60.0];
 
+fn install_fallback_fonts(ctx: &egui::Context) {
+    const FALLBACK_CANDIDATES: &[(&str, &str)] = &[
+        ("system-freesans", "/usr/share/fonts/gnu-free/FreeSans.ttf"),
+        (
+            "system-dejavu",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ),
+        (
+            "system-dejavu-alt",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        ),
+        (
+            "system-devanagari-droid",
+            "/usr/share/fonts/google-droid-sans-fonts/DroidSansDevanagari-Regular.ttf",
+        ),
+        (
+            "system-devanagari-noto",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        ),
+        (
+            "system-symbols2",
+            "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
+        ),
+    ];
+
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded_any = false;
+    for (name, path) in FALLBACK_CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert((*name).to_string(), egui::FontData::from_owned(bytes));
+            if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                prop.push((*name).to_string());
+            }
+            if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                mono.push((*name).to_string());
+            }
+            loaded_any = true;
+        }
+    }
+    if loaded_any {
+        ctx.set_fonts(fonts);
+    }
+}
+
 fn apply_theme(ctx: &egui::Context) {
+    install_fallback_fonts(ctx);
     let mut style = (*ctx.style()).clone();
+    style.animation_time = 0.03;
     style.spacing.item_spacing = egui::vec2(7.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size = egui::vec2(32.0, 28.0);
@@ -112,17 +159,6 @@ fn card_frame(bg: Color32, stroke: Color32, selected: bool) -> egui::Frame {
         ))
         .rounding(egui::Rounding::same(9.0))
         .inner_margin(12.0)
-}
-
-fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
-    egui::Frame::none()
-        .fill(BTN_BG)
-        .stroke(Stroke::new(1.0_f32, color.linear_multiply(0.55)))
-        .rounding(egui::Rounding::same(12.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(12.0).color(color));
-        });
 }
 
 fn parse_hex_color(s: &str) -> Option<Color32> {
@@ -281,11 +317,18 @@ struct ViewCache {
     meta: Vec<EntryMeta>,
     query_valid: bool,
     query: String,
+    pinned_on_top: bool,
     visible_indices: Vec<usize>,
 }
 
 impl ViewCache {
-    fn refresh(&mut self, entries: &[ClipboardEntry], history_version: u64, raw_query: &str) {
+    fn refresh(
+        &mut self,
+        entries: &[ClipboardEntry],
+        history_version: u64,
+        raw_query: &str,
+        pinned_on_top: bool,
+    ) {
         if self.meta_version != Some(history_version) || self.meta.len() != entries.len() {
             self.meta = entries
                 .iter()
@@ -296,19 +339,28 @@ impl ViewCache {
         }
 
         let query = raw_query.trim();
-        if !self.query_valid || self.query != query {
+        if !self.query_valid || self.query != query || self.pinned_on_top != pinned_on_top {
             let query_lower = query.to_lowercase();
             self.visible_indices = entries
                 .iter()
                 .enumerate()
-                .rev()
                 .filter(|(idx, _)| {
                     query_lower.is_empty() || self.meta[*idx].content_lower.contains(&query_lower)
                 })
                 .map(|(idx, _)| idx)
                 .collect();
+            // Always sort newest-first by timestamp (reverse index breaks ties);
+            // when On Top is enabled, float pinned entries to the top in timestamp order.
+            self.visible_indices.sort_by_key(|&idx| {
+                (
+                    pinned_on_top && !entries[idx].pinned,
+                    std::cmp::Reverse(entries[idx].timestamp),
+                    std::cmp::Reverse(idx),
+                )
+            });
             self.query.clear();
             self.query.push_str(query);
+            self.pinned_on_top = pinned_on_top;
             self.query_valid = true;
         }
     }
@@ -348,6 +400,25 @@ fn render_badge(ui: &mut egui::Ui, meta: &EntryMeta) {
     ui.label(RichText::new(badge).size(12.5).color(MUTED));
 }
 
+fn draw_triangle(painter: &egui::Painter, center: egui::Pos2, up: bool, color: Color32) {
+    let half_w = 4.2_f32;
+    let half_h = 3.2_f32;
+    let points = if up {
+        vec![
+            egui::pos2(center.x, center.y - half_h),
+            egui::pos2(center.x + half_w, center.y + half_h),
+            egui::pos2(center.x - half_w, center.y + half_h),
+        ]
+    } else {
+        vec![
+            egui::pos2(center.x - half_w, center.y - half_h),
+            egui::pos2(center.x + half_w, center.y - half_h),
+            egui::pos2(center.x, center.y + half_h),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
 fn render_expand_button(
     ui: &mut egui::Ui,
     id: u64,
@@ -355,21 +426,56 @@ fn render_expand_button(
     compact: bool,
     action: &mut Option<CardAction>,
 ) {
-    let (label, hover) = match (is_expanded, compact) {
-        (true, true) => ("▲", "Collapse"),
-        (false, true) => ("▼", "Expand"),
-        (true, false) => ("▲ Collapse", "Collapse"),
-        (false, false) => ("▼ Expand", "Expand"),
-    };
-    let resp = if compact {
-        icon_button(ui, label, ACCENT)
+    let text = if compact {
+        ""
+    } else if is_expanded {
+        "Collapse"
     } else {
-        action_button(ui, label, ACCENT)
+        "Expand"
     };
+    let hover = if is_expanded { "Collapse" } else { "Expand" };
+    let desired_size = if compact {
+        egui::vec2(34.0, 29.0)
+    } else {
+        let approx_text_w = if is_expanded { 52.0 } else { 44.0 };
+        egui::vec2(approx_text_w + 34.0, 29.0)
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    let hovered = resp.hovered();
+    let fill = if resp.is_pointer_button_down_on() {
+        CARD_SELECTED
+    } else if hovered {
+        BTN_HOVER
+    } else {
+        BTN_BG
+    };
+    let stroke_color = if hovered { ACCENT } else { STROKE };
+    ui.painter()
+        .rect_filled(rect, egui::Rounding::same(6.0), fill);
+    ui.painter().rect_stroke(
+        rect,
+        egui::Rounding::same(6.0),
+        Stroke::new(1.0_f32, stroke_color),
+    );
+    let tri_center = if compact {
+        rect.center()
+    } else {
+        egui::pos2(rect.left() + 14.0, rect.center().y)
+    };
+    draw_triangle(ui.painter(), tri_center, is_expanded, ACCENT);
+    if !compact {
+        ui.painter().text(
+            egui::pos2(rect.left() + 24.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(12.5),
+            ACCENT,
+        );
+    }
     if resp.clicked() {
         *action = Some(CardAction::ToggleExpand(id));
     }
-    if compact && resp.hovered() {
+    if compact && hovered {
         resp.on_hover_text(hover);
     }
 }
@@ -560,6 +666,7 @@ struct ClipStashApp {
     history_error: Option<String>,
     is_expanded: bool,
     always_on_top: bool,
+    pinned_on_top: bool,
     is_paused: bool,
     expanded_items: HashSet<u64>,
     selected: Option<u64>,
@@ -593,9 +700,10 @@ impl ClipStashApp {
         let mut toast =
             clipboard_error.map(|err| (format!("Clipboard unavailable: {err}"), Instant::now()));
         let daemon_running = DaemonLock::is_running(&history_path);
+        let is_paused = storage::is_paused(&history_path);
 
-        // Only capture/save when the existing file loaded cleanly and no daemon owns capture.
-        if history_error.is_none() && !daemon_running {
+        // Only capture/save when the existing file loaded cleanly, not paused, and no daemon owns capture.
+        if history_error.is_none() && !daemon_running && !is_paused {
             if let Some(monitor) = monitor.as_mut() {
                 if let Some(content) = monitor.get_current_content().ok().flatten() {
                     if let Some(matched) = sensitive::detect_sensitive(&content) {
@@ -629,12 +737,13 @@ impl ClipStashApp {
             daemon_running,
             last_daemon_check: Instant::now(),
             always_on_top: config.always_on_top,
+            pinned_on_top: false,
             config,
             search_query: String::new(),
             toast,
             history_error,
             is_expanded: true,
-            is_paused: false,
+            is_paused,
             expanded_items: HashSet::new(),
             selected: None,
             focus_search: true,
@@ -803,6 +912,7 @@ impl ClipStashApp {
             self.history.list(),
             self.history_version,
             &self.search_query,
+            self.pinned_on_top,
         );
     }
 
@@ -869,6 +979,7 @@ impl ClipStashApp {
                 };
                 self.selected = Some(entries[visible[next]].id);
                 self.scroll_to_selected = true;
+                ctx.request_repaint();
             }
         }
 
@@ -953,67 +1064,38 @@ impl ClipStashApp {
         } else {
             (if compact { "🔒" } else { "🔒 Pause" }, TEXT)
         };
-        let pause_response = ui
-            .add_enabled(
-                !self.daemon_running,
-                egui::Button::new(RichText::new(label).size(12.5).color(color))
-                    .fill(BTN_BG)
-                    .stroke(Stroke::new(1.0_f32, STROKE))
-                    .rounding(egui::Rounding::same(6.0))
-                    .min_size(egui::vec2(0.0, 29.0)),
-            )
-            .on_hover_text(if self.daemon_running {
-                "Background daemon is capturing clipboard; stop it to pause"
-            } else {
-                "Pause or resume clipboard recording"
-            });
-        if pause_response.clicked() {
-            self.is_paused = !self.is_paused;
-            let msg = if self.is_paused {
-                "🔒 Recording paused — copies won't be saved"
-            } else {
-                "🔓 Recording resumed"
-            };
-            self.toast = Some((msg.to_string(), Instant::now()));
+        if action_button(ui, label, color)
+            .on_hover_text("Pause or resume clipboard recording")
+            .clicked()
+        {
+            let next = !self.is_paused;
+            match storage::set_paused(&self.history_path, next) {
+                Ok(()) => self.is_paused = next,
+                Err(err) => {
+                    self.toast = Some((format!("Save failed: {err:#}"), Instant::now()));
+                }
+            }
         }
 
-        let top_icon = if compact {
-            if self.always_on_top {
+        let sort_label = if compact {
+            if self.pinned_on_top {
                 "📌"
             } else {
                 "📍"
             }
-        } else if self.always_on_top {
-            "📌 Pinned"
+        } else if self.pinned_on_top {
+            "📌 On Top"
         } else {
-            "📍 Float"
+            "📍 Normal"
         };
-        if action_button(ui, top_icon, if self.always_on_top { TEXT } else { MUTED })
-            .on_hover_text("Toggle always on top")
+        if action_button(ui, sort_label, if self.pinned_on_top { GOLD } else { TEXT })
+            .on_hover_text("Sort pinned items first (On Top) or strictly by timestamp (Normal)")
             .clicked()
         {
-            self.always_on_top = !self.always_on_top;
-            let level = if self.always_on_top {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            };
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
-            self.save_config();
-            let msg = if self.always_on_top {
-                "📌 Window pinned on top"
-            } else {
-                "📍 Window floats normally"
-            };
-            self.toast = Some((msg.to_string(), Instant::now()));
+            self.pinned_on_top = !self.pinned_on_top;
         }
 
         if !compact {
-            if self.daemon_running {
-                status_pill(ui, "Daemon", SUCCESS);
-            } else if self.is_paused {
-                status_pill(ui, "Paused", DANGER);
-            }
             ui.label(
                 RichText::new(format!("{} items", self.history.list().len()))
                     .size(12.5)
@@ -1252,9 +1334,14 @@ impl ClipStashApp {
                 let scroll_to_selected = self.scroll_to_selected;
                 let expanded_items = &self.expanded_items;
 
+                let extra_scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if extra_scroll_y.abs() > 0.0 {
+                            ui.scroll_with_delta(egui::vec2(0.0, extra_scroll_y * 3.0));
+                            ctx.request_repaint();
+                        }
                         ui.set_max_width(width);
                         for &idx in &self.cache.visible_indices {
                             let entry = &entries[idx];
@@ -1330,7 +1417,7 @@ impl ClipStashApp {
                                 .response;
 
                             if selected && scroll_to_selected {
-                                response.scroll_to_me(Some(Align::Center));
+                                response.scroll_to_me(None);
                             }
                             ui.add_space(8.0);
                         }
@@ -1363,6 +1450,7 @@ impl eframe::App for ClipStashApp {
 
         if self.last_daemon_check.elapsed() >= Duration::from_secs(2) {
             self.daemon_running = DaemonLock::is_running(&self.history_path);
+            self.is_paused = storage::is_paused(&self.history_path);
             self.last_daemon_check = Instant::now();
         }
         self.reload_history_if_changed();
@@ -1447,6 +1535,7 @@ mod tests {
             history_error: None,
             is_expanded: true,
             always_on_top: true,
+            pinned_on_top: false,
             is_paused: false,
             expanded_items: HashSet::new(),
             selected: None,
@@ -1479,7 +1568,7 @@ mod tests {
         history.add_entry("line1\nline2\nline3\nline4".into());
         let mut cache = ViewCache::default();
 
-        cache.refresh(history.list(), 0, "  EXAMPLE ");
+        cache.refresh(history.list(), 0, "  EXAMPLE ", false);
         assert_eq!(cache.visible_indices, vec![0]);
         assert_eq!(cache.meta[0].kind, Kind::Url);
         assert_eq!(cache.meta[1].line_count, 4);
@@ -1489,17 +1578,17 @@ mod tests {
 
         // Same query & version reuses cached vector cleanly.
         let before_ptr = cache.meta.as_ptr();
-        cache.refresh(history.list(), 0, "EXAMPLE");
+        cache.refresh(history.list(), 0, "EXAMPLE", false);
         assert_eq!(cache.meta.as_ptr(), before_ptr);
         assert_eq!(cache.visible_indices, vec![0]);
 
         // Clearing query returns newest-first order.
-        cache.refresh(history.list(), 0, "");
+        cache.refresh(history.list(), 0, "", false);
         assert_eq!(cache.visible_indices, vec![1, 0]);
 
         // Bumping version refreshes metadata and visible indices.
         history.add_entry("hello example".into());
-        cache.refresh(history.list(), 1, "example");
+        cache.refresh(history.list(), 1, "example", false);
         assert_eq!(cache.visible_indices, vec![2, 0]);
     }
 
@@ -1669,5 +1758,44 @@ mod tests {
         assert!(app.history_version > version_after_first);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_entries_float_to_top_only_when_enabled() {
+        let mut history = ClipboardHistory::new(10);
+        history.add_entry("unpinned-old".into());
+        history.add_entry("pinned-old".into());
+        history.add_entry("unpinned-new".into());
+        history.add_entry("pinned-new".into());
+        let p_old = history.list()[1].id;
+        let p_new = history.list()[3].id;
+        history.toggle_pin(p_old);
+        history.toggle_pin(p_new);
+
+        let mut cache = ViewCache::default();
+
+        // Normal mode: strictly sorted by timestamp (newest first).
+        cache.refresh(history.list(), 0, "", false);
+        let normal: Vec<&str> = cache
+            .visible_indices
+            .iter()
+            .map(|&idx| history.list()[idx].content.as_str())
+            .collect();
+        assert_eq!(
+            normal,
+            vec!["pinned-new", "unpinned-new", "pinned-old", "unpinned-old"]
+        );
+
+        // On Top mode: pinned entries move to top in timestamp order.
+        cache.refresh(history.list(), 0, "", true);
+        let on_top: Vec<&str> = cache
+            .visible_indices
+            .iter()
+            .map(|&idx| history.list()[idx].content.as_str())
+            .collect();
+        assert_eq!(
+            on_top,
+            vec!["pinned-new", "pinned-old", "unpinned-new", "unpinned-old"]
+        );
     }
 }

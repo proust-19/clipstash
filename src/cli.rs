@@ -82,32 +82,33 @@ fn run_daemon(history_path: &Path, max_entries: usize) -> Result<()> {
     let _daemon_lock = DaemonLock::acquire(history_path)?;
 
     println!("Starting ClipStash daemon...");
+    let mut monitor = ClipboardMonitor::new()?;
     println!("Monitoring clipboard for changes...");
     println!("Press Ctrl+C to stop.");
 
-    let mut monitor = ClipboardMonitor::new()?;
-
     // Capture whatever is already on the clipboard at startup.
-    if let Some(content) = monitor.get_current_content()? {
-        if let Some(matched) = sensitive::detect_sensitive(&content) {
-            eprintln!(
-                "Skipped sensitive initial clipboard content: {}",
-                matched.label()
-            );
-        } else {
-            let (added, _) = ClipboardHistory::transact(history_path, |history| {
-                history.set_max_entries(max_entries);
-                Ok(history.add_entry(content))
-            })?;
-            if added {
-                println!("Captured initial clipboard content.");
+    if !crate::storage::is_paused(history_path) {
+        if let Some(content) = monitor.get_current_content()? {
+            if let Some(matched) = sensitive::detect_sensitive(&content) {
+                eprintln!(
+                    "Skipped sensitive initial clipboard content: {}",
+                    matched.label()
+                );
+            } else {
+                let (added, _) = ClipboardHistory::transact(history_path, |history| {
+                    history.set_max_entries(max_entries);
+                    Ok(history.add_entry(content))
+                })?;
+                if added {
+                    println!("Captured initial clipboard content.");
+                }
             }
         }
     }
 
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if !monitor.has_changed() {
+        if !monitor.has_changed() || crate::storage::is_paused(history_path) {
             continue;
         }
         let Some(content) = monitor.last_content().map(str::to_string) else {

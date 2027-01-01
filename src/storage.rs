@@ -50,6 +50,33 @@ fn daemon_lock_path(path: &Path) -> PathBuf {
     path.with_file_name(lock_name)
 }
 
+fn pause_flag_path(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_else(|| OsStr::new("clipstash"));
+    let mut flag_name = OsString::from(".");
+    flag_name.push(name);
+    flag_name.push(".paused");
+    path.with_file_name(flag_name)
+}
+
+/// Returns true when recording is paused (shared between GUI and daemon).
+pub fn is_paused(history_path: &Path) -> bool {
+    pause_flag_path(history_path).exists()
+}
+
+/// Persists the shared pause flag so both GUI and daemon honor Pause/Resume.
+pub fn set_paused(history_path: &Path, paused: bool) -> Result<()> {
+    let path = pause_flag_path(history_path);
+    if paused {
+        write_private_file(&path, b"paused\n")
+    } else {
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("Failed to remove {}", path.display())),
+        }
+    }
+}
+
 fn open_private_lock(path: &Path) -> Result<File> {
     OpenOptions::new()
         .read(true)
@@ -386,6 +413,19 @@ mod tests {
         assert!(DaemonLock::acquire(&path).is_err());
         drop(lock);
         assert!(!DaemonLock::is_running(&path));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_pause_flag_round_trip() {
+        let (dir, path) = temp_history_path("pause-flag");
+        assert!(!is_paused(&path));
+        set_paused(&path, true).unwrap();
+        assert!(is_paused(&path));
+        set_paused(&path, false).unwrap();
+        assert!(!is_paused(&path));
+        // Clearing when already unpaused is a no-op.
+        set_paused(&path, false).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

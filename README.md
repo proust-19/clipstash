@@ -11,7 +11,7 @@ Built with **Rust** and **egui**, ClipStash offers both a CLI tool and a floatin
 - 🪟 **Floating Desktop Window & Compact Bubble Mode**:
   - **Full Window**: Resizable, floating desktop window with dark theme aesthetics.
   - **Compact Bubble Mode**: Collapse to a minimal draggable widget (`192x60px`) and expand on click (or `Ctrl+F`).
-  - **Always-on-Top Toggle**: Pin window to stay on top (`📌 Pinned` / `📍 Float`). Wayland compositors may ignore window positioning or always-on-top requests.
+  - **Timestamp & Pin Sorting (`📍 Normal` / `📌 On Top`)**: Entries default to newest-first timestamp order; toggle **`📌 On Top`** to place pinned entries at the top in timestamp order. Pinned items (`📌`) are always protected from clears.
 - 📐 **Long-text Preview & Expandable Cards**: Long text entries wrap in previews; multi-line entries expand and collapse in place.
 - ↕️ **Multi-line Expand & Collapse**: Multi-line clipboard entries (> 2 lines) include collapsible cards (`▼ Expand` / `▲ Collapse`).
 - 📌 **Pin & Protect Entries**: Pin important text snippets so they are preserved across history clear operations.
@@ -26,7 +26,16 @@ Built with **Rust** and **egui**, ClipStash offers both a CLI tool and a floatin
 
 ## 🚀 Installation & Setup
 
-### Prerequisites
+### Download Prebuilt Binary (Linux x86_64)
+
+Download `clipstash-v*-x86_64-unknown-linux-gnu.tar.gz` (and verify with the `.sha256` file) from the [GitHub Releases](https://github.com/proust-19/clipstash/releases) page:
+```bash
+tar -xzf clipstash-v*-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin
+cp clipstash-v*-x86_64-unknown-linux-gnu/clipstash ~/.local/bin/clipstash
+```
+
+### Prerequisites (Build from Source)
 
 Ensure Rust and Cargo are installed on your system. If not, install via [rustup.rs](https://rustup.rs/):
 ```bash
@@ -97,7 +106,7 @@ Run the background daemon to monitor and record clipboard changes automatically:
 clipstash daemon --max-entries 100
 ```
 
-Only one daemon can run per history file. If a daemon is running, the GUI leaves clipboard capture to it (the GUI pause button is disabled while the daemon owns capture) and automatically reloads new entries written by the daemon or CLI. If no daemon is running, the GUI captures clipboard changes itself.
+Only one daemon can run per history file. If a daemon is running, the GUI leaves clipboard capture to it and automatically reloads new entries written by the daemon or CLI; `Pause`/`Resume` in the GUI controls recording for both. If no daemon is running, the GUI captures clipboard changes itself.
 
 > On Wayland, clipboard monitoring requires a compositor that exposes the data-control protocol (tested on X11/XWayland; Hyprland/Sway native Wayland sessions are unverified). GNOME Wayland does not provide this protocol; use X11/XWayland or a compositor such as Hyprland/Sway.
 
